@@ -9,6 +9,21 @@ Built on yt-dlp, signed in to YouTube with a **spare Google account**. Since abo
 you're not a bot"). A signed-in session gets through. This replaced the old pytubefix
 service, whose code was stored in a Railway variable.
 
+## Railway service settings
+
+Set on the service itself, because Railway no longer reads `railway.json`:
+
+| Setting | Value |
+| --- | --- |
+| Builder | the `Dockerfile` (Python 3.12 + Node 22) |
+| Health check | `/health`, timeout 180 s |
+| Restart | on failure, up to 10 times |
+| Region | `us-west2`, 1 replica (the sign-in was tested from there) |
+| Domain | public `*.up.railway.app`; ReelMatrix's `LICENSED_MUSIC_URL` points at it |
+
+Deploy from this folder with `railway up -s yt-downloader-api`. Once this repo is on GitHub,
+connect the service to it so that pushes to `main` deploy.
+
 ## Variables (set in Railway, never committed)
 
 | Name | What |
