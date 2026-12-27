@@ -73,7 +73,7 @@ class Download(Base):
             r = self.c.get("/download_audio?url=PMCu0JtizCk", headers={"X-API-Key": "k1"})
         self.assertEqual(r.status_code, 200)
 
-    def _fake(self, vid, out_dir):
+    def _fake(self, vid, out_dir, *rest):
         p = os.path.join(out_dir, vid + ".m4a")
         with open(p, "wb") as f:
             f.write(b"\0" * 5000)
@@ -82,7 +82,7 @@ class Download(Base):
     def test_audio_returned_as_audio_and_temp_cleaned(self):
         seen = {}
 
-        def fake(vid, out_dir):
+        def fake(vid, out_dir, *rest):
             seen["dir"] = out_dir
             return self._fake(vid, out_dir)
 
@@ -111,6 +111,11 @@ class Download(Base):
             r = self.c.get("/download_audio?url=PMCu0JtizCk&key=k1")
         self.assertIn("no sign-in cookies", r.get_json()["error"])
 
+    def test_server_block_shapes_are_503(self):
+        for msg in ["ERROR: The downloaded file is empty", "ERROR: [youtube] x: Requested format is not available. Use --list-formats",
+                    "ERROR: unable to download video data: HTTP Error 403: Forbidden", "ERROR: [youtube] x: Please sign in."]:
+            self.assertIsInstance(main.classify(main.yt_dlp.utils.DownloadError(msg)), main.Blocked, msg)
+
     def test_gone_is_404(self):
         err = main.yt_dlp.utils.DownloadError("ERROR: [youtube] PMCu0JtizCk: Video unavailable. This video has been removed")
         with mock.patch.object(main.yt_dlp, "YoutubeDL", side_effect=err):
@@ -131,10 +136,25 @@ class Health(Base):
         self.assertNotIn("k1", str(b))
 
     def test_check_reports_and_caches(self):
-        with mock.patch.object(main, "probe", return_value=[{"format_id": "140"}]) as p:
+        with mock.patch.object(main, "probe", return_value=123456) as p:
             self.assertEqual(self.c.get("/health?check=1").get_json()["youtube"], "ok")
             self.assertTrue(self.c.get("/health?check=1").get_json()["cached"])
             self.assertEqual(p.call_count, 1)
+
+    def test_clients_parsed_and_passed(self):
+        self.assertEqual(main.clients_from("TV, web_safari,bad name!,"), ["tv", "web_safari"])
+        self.assertEqual(main.ydl_options("/tmp", ["tv"])["extractor_args"], {"youtube": {"player_client": ["tv"]}})
+        self.assertNotIn("extractor_args", main.ydl_options("/tmp"))
+        with mock.patch.dict(os.environ, {"YT_CLIENTS": "web_safari"}):
+            self.assertEqual(main.ydl_options("/tmp")["extractor_args"]["youtube"]["player_client"], ["web_safari"])
+
+    def test_clients_on_check_need_the_key(self):
+        with mock.patch.object(main, "probe", return_value=1) as p:
+            self.c.get("/health?check=1&clients=tv")
+            self.assertEqual(p.call_args.args[1], None)  # no key: default clients
+            b = self.c.get("/health?check=1&clients=tv&key=k1").get_json()
+            self.assertEqual(p.call_args.args[1], ["tv"])
+            self.assertEqual(b["clients"], ["tv"])
 
     def test_check_blocked(self):
         with mock.patch.object(main, "probe", side_effect=main.Blocked("bot")):

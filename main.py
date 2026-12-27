@@ -8,8 +8,9 @@ Drop-in for the old pytubefix service (same address, same key, same replies):
       503  YouTube's bot check refused the download (sign-in missing or expired)
       500  anything else, as {"error": "..."}
   GET /health            -> {"ok": true, ...}        (Railway's health check; no YouTube call)
-  GET /health?check=1    -> downloads nothing, asks YouTube for one known video and says
-                            whether the sign-in works. No key needed; cached for 60 s.
+  GET /health?check=1    -> downloads one known video's smallest audio (and deletes it) and
+                            says whether downloads work. No key needed; cached for 60 s.
+                            With the key, &clients=tv,web_safari tries other YouTube clients.
 
 Why yt-dlp with a signed-in account: since ~2026-12-21 YouTube refuses most downloads from
 Railway's server addresses ("Sign in to confirm you're not a bot"). A signed-in session gets
@@ -19,6 +20,7 @@ Variables:
   API_KEY         required; the key ReelMatrix sends as ?key= (or the X-API-Key header)
   YT_COOKIES      the spare account's cookies.txt, as pasted text or base64
   CHECK_VIDEO_ID  the video /health?check=1 asks about (default: Dil Bechara title track)
+  YT_CLIENTS      optional: yt-dlp YouTube clients to use, e.g. "tv,web_safari" (default: yt-dlp's)
 
 Never logged: the key, the cookies.
 """
@@ -122,9 +124,17 @@ def signed_in_cookies():
     return bool(names & {"SAPISID", "__Secure-3PSID", "__Secure-1PSID", "SID"})
 
 
-def ydl_options(out_dir):
+CLIENT_RE = re.compile(r"^[a-z_]{2,24}$")
+
+
+def clients_from(text):
+    """'tv,web_safari' -> ['tv', 'web_safari']: yt-dlp YouTube clients to ask, in order."""
+    return [c for c in (x.strip().lower() for x in (text or "").split(",")) if CLIENT_RE.match(c)]
+
+
+def ydl_options(out_dir, clients=None, fmt="bestaudio[ext=m4a]/bestaudio"):
     opts = {
-        "format": "bestaudio[ext=m4a]/bestaudio",
+        "format": fmt,
         "outtmpl": os.path.join(out_dir, "%(id)s.%(ext)s"),
         "noplaylist": True,
         "quiet": True,
@@ -139,10 +149,21 @@ def ydl_options(out_dir):
     cf = cookie_file()
     if cf:
         opts["cookiefile"] = cf
+    # Which YouTube app yt-dlp pretends to be. Some are refused from server addresses where
+    # others work; YT_CLIENTS sets the default, ?clients= tries others (key needed).
+    clients = clients or clients_from(os.environ.get("YT_CLIENTS", ""))
+    if clients:
+        opts["extractor_args"] = {"youtube": {"player_client": clients}}
     return opts
 
 
-BOT_RE = re.compile(r"confirm you.?re not a bot|sign in to confirm|detected as a bot|HTTP Error 403", re.I)
+# What YouTube's refusal of a server address looks like (all seen from Railway 2026-12-27):
+# the bot-check message, a 403 on the file, an empty file, or the audio formats withheld.
+BOT_RE = re.compile(
+    r"confirm you.?re not a bot|sign in to confirm|detected as a bot|please sign in|HTTP Error 403"
+    r"|downloaded file is empty|requested format is not available",
+    re.I,
+)
 GONE_RE = re.compile(
     r"video unavailable|private video|has been removed|no longer available|not available in your country"
     r"|account associated with this video has been terminated|this video is unavailable|does not exist",
@@ -159,11 +180,11 @@ def classify(err):
     return err
 
 
-def fetch_audio(vid, out_dir):
+def fetch_audio(vid, out_dir, clients=None, fmt="bestaudio[ext=m4a]/bestaudio"):
     """Download the audio of video `vid` into out_dir; returns the file's path."""
     with _lock:
         try:
-            with yt_dlp.YoutubeDL(ydl_options(out_dir)) as ydl:
+            with yt_dlp.YoutubeDL(ydl_options(out_dir, clients, fmt)) as ydl:
                 info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=True)
         except yt_dlp.utils.DownloadError as e:
             raise classify(e) from None
@@ -173,15 +194,15 @@ def fetch_audio(vid, out_dir):
     return max(files, key=os.path.getsize)
 
 
-def probe(vid):
-    """Ask YouTube about `vid` without downloading; returns the audio formats it offers."""
-    with _lock:
-        try:
-            with yt_dlp.YoutubeDL({**ydl_options(TMP), "skip_download": True}) as ydl:
-                info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
-        except yt_dlp.utils.DownloadError as e:
-            raise classify(e) from None
-    return [f for f in info.get("formats", []) if f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none")]
+def probe(vid, clients=None):
+    """Really download `vid`'s smallest audio and delete it; returns its size in bytes.
+    (Looking a video up is not enough: from a server address YouTube often lists the
+    formats and then refuses the file itself with HTTP 403.)"""
+    out_dir = tempfile.mkdtemp(prefix="yt-check-")
+    try:
+        return os.path.getsize(fetch_audio(vid, out_dir, clients, fmt="worstaudio/bestaudio"))
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
 
 
 def key_ok():
@@ -207,10 +228,11 @@ def download_audio():
     vid = video_id(request.args.get("url"))
     if not vid:
         return jsonify(error="not a YouTube video link"), 400
+    clients = clients_from(request.args.get("clients"))
     out_dir = tempfile.mkdtemp(prefix="yt-")
     t0 = time.time()
     try:
-        path = fetch_audio(vid, out_dir)
+        path = fetch_audio(vid, out_dir, clients or None)
     except Blocked:
         shutil.rmtree(out_dir, ignore_errors=True)
         log.warning("blocked %s (%.1fs)", vid, time.time() - t0)
@@ -229,7 +251,7 @@ def download_audio():
             data = f.read()
     finally:
         shutil.rmtree(out_dir, ignore_errors=True)
-    log.info("ok %s %d bytes (%.1fs)", vid, len(data), time.time() - t0)
+    log.info("ok %s %d bytes (%.1fs)%s", vid, len(data), time.time() - t0, f" clients={','.join(clients)}" if clients else "")
     mime = "audio/mp4" if path.endswith((".m4a", ".mp4")) else "audio/webm" if path.endswith(".webm") else "audio/mpeg"
     return send_file(io.BytesIO(data), mimetype=mime, as_attachment=True, download_name=os.path.basename(path))
 
@@ -248,13 +270,14 @@ def health():
     }
     if request.args.get("check") != "1":
         return jsonify(body)
-    if _check["body"] and time.time() - _check["at"] < 60:
+    # Trying other clients costs a download each, so that needs the key; the plain check doesn't.
+    clients = clients_from(request.args.get("clients")) if key_ok() else []
+    if not clients and _check["body"] and time.time() - _check["at"] < 60:
         return jsonify({**body, **_check["body"], "cached": True})
     vid = os.environ.get("CHECK_VIDEO_ID", "PMCu0JtizCk")
     t0 = time.time()
     try:
-        audio = probe(vid)
-        res = {"youtube": "ok" if audio else "no audio formats", "audio_formats": len(audio)}
+        res = {"youtube": "ok", "bytes": probe(vid, clients or None)}
     except Blocked:
         res = {"youtube": "blocked", "error": blocked_message()}
     except Unavailable:
@@ -262,5 +285,8 @@ def health():
     except Exception as e:
         res = {"youtube": "error", "error": str(e)[:200]}
     res["seconds"] = round(time.time() - t0, 1)
-    _check.update(at=time.time(), body=res)
+    if clients:
+        res["clients"] = clients
+    else:
+        _check.update(at=time.time(), body=res)
     return jsonify({**body, **res})
