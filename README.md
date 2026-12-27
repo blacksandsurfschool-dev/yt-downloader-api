@@ -69,3 +69,13 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python -m unittest -v          # no network
 API_KEY=dev .venv/bin/gunicorn main:app --bind 127.0.0.1:8099 --workers 1 --threads 4
 ```
+
+## History
+
+- **2026-12-27:** replaced the pytubefix service, which YouTube had blocked from Railway
+  since about 2026-12-21. Tested from Railway: with no sign-in, every yt-dlp client was refused
+  (403, empty file, or no audio formats). Signed in, 10 out of 10 recently failed songs
+  downloaded in about 9 s each. The old service was deleted, along with its code (it was
+  stored in a Railway variable and never kept anywhere else). ReelMatrix's
+  `LICENSED_MUSIC_URL` and `LICENSED_MUSIC_KEY` were pointed at this service, with a new key.
+
