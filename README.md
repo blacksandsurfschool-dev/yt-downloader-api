@@ -21,8 +21,8 @@ Set on the service itself, because Railway no longer reads `railway.json`:
 | Region | `us-west2`, 1 replica (the sign-in was tested from there) |
 | Domain | public `*.up.railway.app`; ReelMatrix's `LICENSED_MUSIC_URL` points at it |
 
-Deploy from this folder with `railway up -s yt-downloader-api`. Once this repo is on GitHub,
-connect the service to it so that pushes to `main` deploy.
+Source: GitHub `blacksandsurfschool-dev/yt-downloader-api`, branch `main`. **Every push to
+`main` deploys the live downloader.**
 
 ## Variables (set in Railway, never committed)
 
